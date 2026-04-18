@@ -2,7 +2,7 @@
  * Diff Extension
  *
  * /diff command shows modified/deleted/new files from git status and opens
- * the selected file in VS Code's diff view.
+ * the selected file in Neovim diff view.
  */
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -17,7 +17,7 @@ interface FileInfo {
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("diff", {
-		description: "Show git changes and open in VS Code diff view",
+		description: "Show git changes and open in Neovim diff view",
 		handler: async (_args, ctx) => {
 			if (!ctx.hasUI) {
 				ctx.ui.notify("No UI available", "error");
@@ -68,8 +68,22 @@ export default function (pi: ExtensionAPI) {
 
 			const WINDOWS_UNSAFE_CMD_CHARS_RE = /[&|<>^%\r\n]/;
 			const quoteCmdArg = (value: string) => `"${value.replace(/"/g, '""')}"`;
+			const quotePosixArg = (value: string) => `'${value.replace(/'/g, `'"'"'`)}'`;
 
-			const openWithCode = async (file: string) => {
+			const openInTmuxWindow = async (command: string, description: string) => {
+				if (process.platform === "win32") {
+					return pi.exec("cmd", ["/d", "/s", "/c", command], { cwd: ctx.cwd });
+				}
+
+				if (!process.env.TMUX) {
+					ctx.ui.notify(`Not running inside tmux, opening ${description} directly`, "info");
+					return pi.exec("sh", ["-lc", command], { cwd: ctx.cwd });
+				}
+
+				return pi.exec("tmux", ["new-window", "-c", ctx.cwd, command], { cwd: ctx.cwd });
+			};
+
+			const openWithNvim = async (file: string) => {
 				if (process.platform === "win32") {
 					if (WINDOWS_UNSAFE_CMD_CHARS_RE.test(file)) {
 						ctx.ui.notify(
@@ -78,49 +92,52 @@ export default function (pi: ExtensionAPI) {
 						);
 						return null;
 					}
-					const commandLine = `code -g ${quoteCmdArg(file)}`;
-					return pi.exec("cmd", ["/d", "/s", "/c", commandLine], { cwd: ctx.cwd });
+					const commandLine = `nvim ${quoteCmdArg(file)}`;
+					return openInTmuxWindow(commandLine, file);
 				}
-				return pi.exec("code", ["-g", file], { cwd: ctx.cwd });
+
+				const commandLine = `nvim -- ${quotePosixArg(file)}`;
+				return openInTmuxWindow(commandLine, file);
 			};
 
 			const openSelected = async (fileInfo: FileInfo): Promise<void> => {
 				try {
-					// Open in VS Code diff view.
-					// For untracked files, git difftool won't work, so fall back to just opening the file.
+					// For untracked files, there is no base to diff against, so just open the file.
 					if (fileInfo.status === "?") {
-						const openResult = await openWithCode(fileInfo.file);
+						const openResult = await openWithNvim(fileInfo.file);
 						if (!openResult) return;
 						if (openResult.code !== 0) {
 							const openStderr = openResult.stderr.trim();
 							ctx.ui.notify(
-								`Failed to open ${fileInfo.file} (exit ${openResult.code})${openStderr ? `: ${openStderr}` : ""}`,
+								`Failed to open ${fileInfo.file} in nvim (exit ${openResult.code})${openStderr ? `: ${openStderr}` : ""}`,
 								"error",
 							);
 						}
 						return;
 					}
 
-					const diffResult = await pi.exec("git", ["difftool", "-y", "--tool=vscode", fileInfo.file], {
-						cwd: ctx.cwd,
-					});
+					const diffCommand = process.platform === "win32"
+						? `git difftool -y --tool=nvimdiff ${quoteCmdArg(fileInfo.file)}`
+						: `git difftool -y --tool=nvimdiff -- ${quotePosixArg(fileInfo.file)}`;
+					const diffResult = await openInTmuxWindow(diffCommand, `${fileInfo.file} diff`);
+					if (!diffResult) return;
 					if (diffResult.code !== 0) {
 						const diffStderr = diffResult.stderr.trim();
 						ctx.ui.notify(
-							`Failed to show diff with vscode for ${fileInfo.file} (exit ${diffResult.code})${diffStderr ? `: ${diffStderr}` : ""}`,
+							`Failed to show diff with nvimdiff for ${fileInfo.file} (exit ${diffResult.code})${diffStderr ? `: ${diffStderr}` : ""}`,
 							"error",
 						);
 						ctx.ui.notify(
-							"Troubleshooting: check git difftool config (e.g. `git config --get difftool.vscode.cmd`).",
+							"Troubleshooting: check git difftool config (e.g. `git config --get difftool.nvimdiff.cmd`).",
 							"info",
 						);
 
-						const openResult = await openWithCode(fileInfo.file);
+						const openResult = await openWithNvim(fileInfo.file);
 						if (!openResult) return;
 						if (openResult.code !== 0) {
 							const openStderr = openResult.stderr.trim();
 							ctx.ui.notify(
-								`Failed to open ${fileInfo.file} (exit ${openResult.code})${openStderr ? `: ${openStderr}` : ""}`,
+								`Failed to open ${fileInfo.file} in nvim (exit ${openResult.code})${openStderr ? `: ${openStderr}` : ""}`,
 								"error",
 							);
 						}
